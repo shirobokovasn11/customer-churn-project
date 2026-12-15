@@ -1,0 +1,68 @@
+# Виртуальные окружения
+venv/
+.venv/
+env/
+ENV/
+
+# Python байт-код
+__pycache__/
+*.py[cod]
+*\$py.class
+*.so
+
+# Тесты и покрытие
+.pytest_cache/
+htmlcov/
+.coverage
+.coveragerc
+
+# Переменные окружения и секреты
+.env
+.env.local
+.env.*
+!.env.example
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Логи и временные файлы
+*.log
+tmp/
+temp/
+
+# Дампы и модели (большие бинарные файлы)
+backup.dump
+*.dump
+churn_model.joblib
+*.joblib
+
+# Отчёты и артефакты прогонов
+baseline_report.txt
+cleaning_report.txt
+evaluate_final_report.txt
+hypotheses_results.csv
+model_meta.json
+
+# Временные файлы и бэкапы
+*-backup.txt
+check_leak.py
+
+# Папки с нестандартными именами
+\342\206\222*/
+
+# Артефакты прогонов и отчёты
+*.csv
+*.txt
+reports/
+figures/
+
+# Странная папка со спецсимволами (дубликат или мусор)
+\342\206\222/
+
+# Модели и дампы (если появятся)
+*.joblib
+*.dump
+

@@ -1,0 +1,13 @@
+[tool.coverage.run]
+omit = [
+    "tests/*",
+    "*__init__.py"
+]
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false
+precision = 2
+exclude_lines = [
+    "if __name__ == .__main__.:",
+]
