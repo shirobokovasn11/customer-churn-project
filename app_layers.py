@@ -21,7 +21,12 @@ try:
 except Exception:
     PSYCOPG_OK = False
 
-DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD = "localhost", 5433, "churn_db", "postgres", "ghbrkflyfz22"
+DB_HOST = os.environ.get("DB_HOST", "localhost")
+DB_PORT = int(os.environ.get("DB_PORT", 5433))
+DB_NAME = os.environ.get("DB_NAME", "churn_db")
+DB_USER = os.environ.get("DB_USER", "postgres")
+DB_PASSWORD = os.environ.get("DB_PASSWORD", "ghbrkflyfz22")
+
 CONNECT_TIMEOUT = 5
 TARGET = "Churn"
 ID_COLS = {"id", "customerid"}
@@ -115,6 +120,7 @@ def split_columns(df):
     return num_cols, cat_cols
 
 
+@st.cache_data(ttl=600, show_spinner=False)
 def compute_eda(df_raw):
     # Считает ВСЕ шесть блоков сразу. Ошибки не глотаются: печатаются в консоль
     # и возвращаются в res["errors"], чтобы блок на экране не исчезал молча.
@@ -288,6 +294,11 @@ def load_data():
     return None, None, pg_error
 
 
+@st.cache_data(ttl=600, show_spinner=False)
+def load_data_cached():
+    return load_data()
+
+
 def build_txt_report(res, source):
     lines = ["ОТЧЁТ EDA — проект «Отток клиентов»", f"Источник: {source}",
              f"Дата: {date.today().isoformat()}", "=" * 60]
@@ -348,6 +359,7 @@ CLEAN_CAT_COLS = ["PreferredLoginDevice", "CityTier", "PreferredPaymentMode", "G
                   "NumberOfDeviceRegistered", "PreferedOrderCat", "SatisfactionScore",
                   "MaritalStatus", "Complain"]
 CLEAN_INT_COLS = {"Tenure", "HourSpendOnApp", "NumberOfAddress", "CouponUsed", "OrderCount"}
+@st.cache_data(ttl=600, show_spinner=False)
 def clean_data(df_raw):
     # Очистка на лету: слой raw не изменяется. Ошибки не глотаются:
     # печатаются в консоль и возвращаются в report["errors"].
@@ -529,6 +541,7 @@ def save_cleaned_to_pg(dfc):
     return len(dfc)
 
 
+@st.cache_data(ttl=600, show_spinner=False)
 def enrich_data(cleaned_df):
     # Слой enriched: обогащение — вычисляемые признаки. Ошибки не глотаются.
     report = {"errors": {}}
@@ -639,6 +652,7 @@ TENUREGROUP_ORDER = {"Новый": 0, "Средний": 1, "Давний": 2}
 ORDINAL_COL = "TenureGroup_ord"
 
 
+@st.cache_data(ttl=600, show_spinner=False)
 def compute_features(cleaned_df):
     # Формирование матрицы признаков НА ЛЕТУ из слоя cleaned. Ошибки не глотаются.
     report = {"errors": {}}
@@ -787,10 +801,44 @@ def save_features_to_pg(dff):
     return len(dff)
 # === END FEATURES PURE ===
 
+
+@st.cache_resource(show_spinner=False)
+def load_model_cached():
+    # Модель и model_meta.json читаются с диска один раз за жизнь контейнера.
+    import json
+    import joblib
+    _here = os.path.dirname(os.path.abspath(__file__))
+    _model_candidates = [
+        os.path.join(_here, "churn_model.joblib"),
+        os.path.join(os.getcwd(), "churn_model.joblib"),
+        os.path.join(os.path.dirname(os.getcwd()), "churn_model.joblib"),
+        os.path.join(_here, "models", "churn_model.joblib"),
+    ]
+    _model_path = next((p for p in _model_candidates if os.path.exists(p)), None)
+    if _model_path is None:
+        return None, None
+    with open(os.path.join(os.path.dirname(_model_path), "model_meta.json"),
+              encoding="utf-8") as _f:
+        meta = json.load(_f)
+    return joblib.load(_model_path), meta
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def load_features_from_pg():
+    # Таблица features из PostgreSQL — раз в 10 минут, а не на каждое обновление.
+    if not PSYCOPG_OK:
+        return None, None
+    try:
+        with psycopg.connect(host=DB_HOST, port=DB_PORT, dbname=DB_NAME, user=DB_USER,
+                             password=DB_PASSWORD, connect_timeout=CONNECT_TIMEOUT) as _conn:
+            return pd.read_sql('SELECT * FROM features."ecom_customers"', _conn), None
+    except Exception as _e:
+        return None, f"{type(_e).__name__}: {_e}"
+
 st.set_page_config(page_title="Хранилище данных: отток клиентов", layout="wide")
 st.title("Хранилище данных проекта: отток клиентов")
 
-df, source, pg_error = load_data()
+df, source, pg_error = load_data_cached()
 
 if df is None:
     st.warning("Нет соединения с PostgreSQL и не найден CSV в папке data.")
@@ -1101,27 +1149,16 @@ with tab_predict:
         _LIBS_OK = False
         st.warning(f"Нужен пакет joblib (pip install joblib): {_e}")
 
-    # --- Поиск файлов модели: рядом со скриптом, в текущей папке, на уровень выше ---
-    _here = os.path.dirname(os.path.abspath(__file__))
-    _model_candidates = [
-        os.path.join(_here, "churn_model.joblib"),
-        os.path.join(os.getcwd(), "churn_model.joblib"),
-        os.path.join(os.path.dirname(os.getcwd()), "churn_model.joblib"),
-        os.path.join(_here, "models", "churn_model.joblib"),
-    ]
-    _model_path = next((p for p in _model_candidates if os.path.exists(p)), None)
+    # --- Модель и метаданные — из кэша (грузятся с диска один раз) ---
+    model, meta = load_model_cached()
 
     if not _LIBS_OK:
         pass
-    elif _model_path is None:
+    elif model is None:
         st.warning("Файлы модели не найдены (churn_model.joblib, model_meta.json). "
                    "Запустите в терминале: python evaluate_final.py")
     else:
-        _meta_path = os.path.join(os.path.dirname(_model_path), "model_meta.json")
         try:
-            model = joblib.load(_model_path)
-            with open(_meta_path, encoding="utf-8") as _f:
-                meta = json.load(_f)
             thr = float(meta["threshold"])
 
             # --- Проверка окружения (как в load_model.py) ---
@@ -1137,14 +1174,7 @@ with tab_predict:
                             f"получено {_got}" + ("" if _ok else " — обновите requirements.txt"))
 
             # --- Данные строго из слоя features (как при обучении модели) ---
-            feat_pg, _pg_err = None, None
-            if PSYCOPG_OK:
-                try:
-                    with psycopg.connect(host=DB_HOST, port=DB_PORT, dbname=DB_NAME, user=DB_USER,
-                                         password=DB_PASSWORD, connect_timeout=CONNECT_TIMEOUT) as _conn:
-                        feat_pg = pd.read_sql('SELECT * FROM features."ecom_customers"', _conn)
-                except Exception as _e:
-                    _pg_err = f"{type(_e).__name__}: {_e}"
+            feat_pg, _pg_err = load_features_from_pg()
 
             if feat_pg is None:
                 st.warning("Слой features недоступен в PostgreSQL. Запустите приложение с "
@@ -1222,6 +1252,48 @@ with tab_predict:
                                "обучении: синонимы категорий → винзорирование IQR → вычисляемые признаки "
                                "(CashbackPerOrder, TenureGroup, IsDormant) → кодирование → стандартизация.")
 
+                    # --- Пресеты профилей для демонстрации (кнопки компактные, слева) ---
+                    bc1, bc2, bc3 = st.columns([2, 2, 5])
+                    _risky = bc1.button("Рискованный профиль → «Уйдёт»")
+                    _good = bc2.button("Благополучный профиль → «Останется»")
+                    if _risky:
+                        st.session_state[f"fs_{fs_tag}_Tenure"] = 2.0
+                        st.session_state[f"fs_{fs_tag}_DaySinceLastOrder"] = 30.0
+                        st.session_state[f"fs_{fs_tag}_OrderCount"] = 1.0
+                        st.session_state["pf_coupons"] = 0
+                        st.session_state["pf_hour"] = 1.0
+                        st.session_state[f"fs_{fs_tag}_CashbackAmount"] = 0.0
+                        st.session_state["pf_hike"] = 25.0
+                        st.session_state["pf_address"] = 1.0
+                        st.session_state["pf_devices"] = 1
+                        st.session_state[f"fs_{fs_tag}_SatisfactionScore"] = 1
+                        st.session_state["pf_city"] = 3
+                        st.session_state["pf_login"] = "Mobile Phone"
+                        st.session_state["pf_payment"] = "E wallet"
+                        st.session_state["pf_ordercat"] = "Mobile Phone"
+                        st.session_state["pf_gender"] = "Male"
+                        st.session_state["pf_marital"] = "Single"
+                        st.session_state[f"fs_{fs_tag}_Complain"] = "Да"
+                    if _good:
+                        st.session_state[f"fs_{fs_tag}_Tenure"] = 30.0
+                        st.session_state[f"fs_{fs_tag}_DaySinceLastOrder"] = 1.0
+                        st.session_state[f"fs_{fs_tag}_OrderCount"] = 6.0
+                        st.session_state["pf_coupons"] = 3
+                        st.session_state["pf_hour"] = 3.0
+                        st.session_state[f"fs_{fs_tag}_CashbackAmount"] = 250.0
+                        st.session_state["pf_hike"] = 15.0
+                        st.session_state["pf_address"] = 3.0
+                        st.session_state["pf_devices"] = 4
+                        st.session_state[f"fs_{fs_tag}_SatisfactionScore"] = 5
+                        st.session_state["pf_city"] = 1
+                        st.session_state["pf_login"] = "Computer"
+                        st.session_state["pf_payment"] = "Credit Card"
+                        st.session_state["pf_ordercat"] = "Laptop & Accessory"
+                        st.session_state["pf_gender"] = "Female"
+                        st.session_state["pf_marital"] = "Married"
+                        st.session_state[f"fs_{fs_tag}_Complain"] = "Нет"
+
+
                     WINSOR_BOUNDS = {
                         "Tenure": (0.0, 33.0), "WarehouseToHome": (5.0, 34.0),
                         "HourSpendOnApp": (1.0, 4.0), "NumberOfAddress": (1.0, 12.0),
@@ -1283,34 +1355,34 @@ with tab_predict:
                             orders = st.slider("OrderCount — заказов за период", 1.0, 16.0,
                                             value=fs_vals.get("OrderCount", 2.0),
                                             step=1.0, key=f"fs_{fs_tag}_OrderCount")
-                            coupons = st.slider("CouponUsed — использовано купонов", 0.0, 16.0, 1.0, 1.0)
-                            hour = st.slider("HourSpendOnApp — часов в приложении", 0.0, 5.0, 3.0, 0.5)
+                            coupons = st.slider("CouponUsed — использовано купонов", 0.0, 16.0, 1.0, 1.0, key="pf_coupons")
+                            hour = st.slider("HourSpendOnApp — часов в приложении", 0.0, 5.0, 3.0, 0.5, key="pf_hour")
                         with c2:
                             st.markdown("**Заказы и деньги**")
                             cashback = st.number_input("CashbackAmount — средний кэшбэк", 0.0, 324.99,
                                                        value=fs_vals.get("CashbackAmount", 163.28),
                                                        key=f"fs_{fs_tag}_CashbackAmount")
                             hike = st.number_input("OrderAmountHikeFromlastYear — прирост заказов, %",
-                                                   0.0, 26.0, 15.0)
-                            address = st.number_input("NumberOfAddress — число адресов", 1.0, 22.0, 3.0)
+                                                   0.0, 26.0, 15.0, key="pf_hike")
+                            address = st.number_input("NumberOfAddress — число адресов", 1.0, 22.0, 3.0, key="pf_address")
                             devices = st.select_slider("NumberOfDeviceRegistered — устройств",
-                                                       options=[1, 2, 3, 4, 5, 6], value=4)
+                                                       options=[1, 2, 3, 4, 5, 6], value=4, key="pf_devices")
                             satisfaction = st.slider("SatisfactionScore — удовлетворённость", 1, 5,
                                                   value=int(fs_vals.get("SatisfactionScore", 3)),
                                                   key=f"fs_{fs_tag}_SatisfactionScore")
                         with c3:
                             st.markdown("**Профиль**")
-                            city = st.select_slider("CityTier — уровень города", options=[1, 2, 3], value=1)
+                            city = st.select_slider("CityTier — уровень города", options=[1, 2, 3], value=1, key="pf_city")
                             login = st.selectbox("PreferredLoginDevice — устройство входа",
-                                                 ["Mobile Phone", "Computer", "Phone"])
+                                                 ["Mobile Phone", "Computer", "Phone"], key="pf_login")
                             payment = st.selectbox("PreferredPaymentMode — способ оплаты",
                                                    ["Credit Card", "Debit Card", "E wallet", "UPI",
-                                                    "Cash on Delivery", "CC", "COD"])
+                                                    "Cash on Delivery", "CC", "COD"], key="pf_payment")
                             ordercat = st.selectbox("PreferedOrderCat — категория заказов",
                                                     ["Laptop & Accessory", "Mobile Phone", "Fashion",
-                                                     "Grocery", "Others", "Mobile"])
-                            gender = st.selectbox("Gender", ["Male", "Female"])
-                            marital = st.selectbox("MaritalStatus", ["Married", "Single", "Divorced"])
+                                                     "Grocery", "Others", "Mobile"], key="pf_ordercat")
+                            gender = st.selectbox("Gender", ["Male", "Female"], key="pf_gender")
+                            marital = st.selectbox("MaritalStatus", ["Married", "Single", "Divorced"], key="pf_marital")
                             complain = st.radio("Complain — была жалоба", ["Нет", "Да"],
                                                  index=int(fs_vals.get("Complain", 0)),
                                                  horizontal=True, key=f"fs_{fs_tag}_Complain")
@@ -1342,6 +1414,33 @@ with tab_predict:
                             f"(код {_tg_code}), «спящий» клиент — "
                             f"**{'да' if _v['IsDormant'] else 'нет'}**, кэшбэк на заказ — "
                             f"**{_v['CashbackPerOrder']:.2f}**.")
+
+                    # --- Рекомендации по удержанию (rule-based, по значимым признакам) ---
+                    recs = []
+                    if satisfaction <= 2:
+                        recs.append(f"SatisfactionScore = {int(satisfaction)} (низкая удовлетворённость) — приоритетная поддержка и компенсация/промокод на следующий заказ.")
+                    if complain == "Да":
+                        recs.append("Была жалоба — назначить персонального менеджера и закрыть обращение в приоритетном порядке.")
+                    if float(tenure) <= 12:
+                        recs.append(f"Tenure = {int(float(tenure))} мес. (новый клиент) — welcome-цепочка: письмо-знакомство, бонус за второй заказ, напоминание о мобильном приложении.")
+                    if int(float(days)) > 7:
+                        recs.append(f"DaySinceLastOrder = {int(float(days))} («спящий» клиент) — триггерная рассылка со скидкой на следующую покупку.")
+                    if float(_v["CashbackPerOrder"]) < 50:
+                        recs.append(f"CashbackPerOrder = {_v['CashbackPerOrder']:.2f} (низкий кэшбэк на заказ) — предложение «+10% кэшбэка на 3 месяца».")
+                    if float(orders) <= 2:
+                        recs.append(f"OrderCount = {int(float(orders))} (редкие заказы) — персональные подборки и бесплатная доставка для повышения частоты покупок.")
+                    st.subheader("Рекомендации по удержанию")
+                    if _verdict == "Уйдёт":
+                        st.markdown("**Клиент приоритетный для отдела удержания.**")
+                    if recs:
+                        for _r in recs:
+                            st.markdown(f"- {_r}")
+                    else:
+                        st.markdown("- Факторов риска не выявлено — достаточно базовой программы лояльности.")
+                    st.caption("Рекомендации формируются автоматически по правилам на основе признаков "
+                               "с наибольшим вкладом в прогноз (удовлетворённость, жалобы, стаж, активность, "
+                               "кэшбэк): сначала — приоритетный вердикт, затем — конкретные маркетинговые действия.")
+
 
                     with st.expander("Значения, ушедшие в модель (введено → стандартизовано)"):
                         CAT_COLS = ["PreferredLoginDevice", "PreferredPaymentMode", "Gender",

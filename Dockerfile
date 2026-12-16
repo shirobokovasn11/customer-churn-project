@@ -11,6 +11,7 @@ RUN pip install --no-cache-dir -r requirements-api.txt
 COPY api/ ./api/
 COPY feature_store ./feature_store
 COPY churn_model.joblib model_meta.json ./
+COPY app_layers.py ./
 
 EXPOSE 8000
 
